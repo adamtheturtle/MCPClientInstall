@@ -1,5 +1,33 @@
 import Foundation
 
+private enum TOMLKeyQuote: Character {
+    case basic = "\""
+    case literal = "'"
+}
+
+private enum TOMLKeyDelimiterScan {
+    case outside
+    case quoted(TOMLKeyQuote)
+    case basicEscape
+
+    mutating func consumeQuotedCharacter(_ character: Character) -> Bool {
+        switch self {
+        case .outside:
+            guard let quote = TOMLKeyQuote(rawValue: character) else { return false }
+            self = .quoted(quote)
+        case .quoted(.basic) where character == "\\":
+            self = .basicEscape
+        case let .quoted(quote) where character == quote.rawValue:
+            self = .outside
+        case .quoted:
+            break
+        case .basicEscape:
+            self = .quoted(.basic)
+        }
+        return true
+    }
+}
+
 func tomlHeaderKeyPath(_ line: String) -> [String]? {
     let array = line.hasPrefix("[[")
     let opener = array ? "[[" : "["
@@ -7,19 +35,14 @@ func tomlHeaderKeyPath(_ line: String) -> [String]? {
     guard line.hasPrefix(opener) else { return nil }
     let start = line.index(line.startIndex, offsetBy: opener.count)
     var index = start
-    var quote: Character?
-    var escaped = false
+    var scanner = TOMLKeyDelimiterScan.outside
     while index < line.endIndex {
         let character = line[index]
-        if escaped {
-            escaped = false
-        } else if quote == "\"", character == "\\" {
-            escaped = true
-        } else if let activeQuote = quote {
-            if character == activeQuote { quote = nil }
-        } else if character == "\"" || character == "'" {
-            quote = character
-        } else if character == "#" {
+        if scanner.consumeQuotedCharacter(character) {
+            index = line.index(after: index)
+            continue
+        }
+        if character == "#" {
             return nil
         } else if line[index...].hasPrefix(closer) {
             let closeEnd = line.index(index, offsetBy: closer.count)
@@ -33,17 +56,11 @@ func tomlHeaderKeyPath(_ line: String) -> [String]? {
 }
 
 func tomlKeyValueKeyPath(_ line: String) -> [String]? {
-    var quote: Character?
-    var escaped = false
+    var scanner = TOMLKeyDelimiterScan.outside
     for index in line.indices {
         let character = line[index]
-        if escaped { escaped = false; continue }
-        if quote == "\"", character == "\\" { escaped = true; continue }
-        if let activeQuote = quote {
-            if character == activeQuote { quote = nil }
-        } else if character == "\"" || character == "'" {
-            quote = character
-        } else if character == "=" {
+        if scanner.consumeQuotedCharacter(character) { continue }
+        if character == "=" {
             return splitTOMLKeyPath(String(line[..<index]))
         } else if character == "#" {
             return nil
@@ -93,50 +110,65 @@ func tomlPhysicalLines(_ text: String) -> [TOMLPhysicalLine] {
 func splitTOMLKeyPath(_ value: String) -> [String]? {
     var result: [String] = []
     var current = ""
-    var quote: Character?
-    var quotedComponent = false
-    var closedQuote = false
+    var state = TOMLKeyComponent.bare
     var index = value.startIndex
 
     while index < value.endIndex {
         let character = value[index]
-        if let activeQuote = quote {
-            if activeQuote == "\"", character == "\\" {
+        switch state {
+        case let .quoted(quote):
+            if quote == .basic, character == "\\" {
                 guard let escape = tomlEscape(in: value, after: index) else { return nil }
                 current += escape.value
                 index = escape.nextIndex
                 continue
-            } else if character == activeQuote {
-                quote = nil
-                closedQuote = true
+            }
+            if character == quote.rawValue {
+                state = .closedQuote
             } else {
                 current.append(character)
             }
-        } else if character == "\"" || character == "'" {
-            guard current.trimmingCharacters(in: .whitespaces).isEmpty else { return nil }
-            current = ""
-            quote = character
-            quotedComponent = true
-        } else if character == "." {
-            let key = quotedComponent ? current : current.trimmingCharacters(in: .whitespaces)
-            guard !key.isEmpty else { return nil }
-            result.append(key)
-            current = ""
-            quotedComponent = false
-            closedQuote = false
-        } else if closedQuote {
-            guard character.isWhitespace else { return nil }
-        } else {
-            current.append(character)
+        case .bare, .closedQuote:
+            if let quote = TOMLKeyQuote(rawValue: character) {
+                guard current.trimmingCharacters(in: .whitespaces).isEmpty else { return nil }
+                current = ""
+                state = .quoted(quote)
+            } else if character == "." {
+                guard let key = state.key(current) else { return nil }
+                result.append(key)
+                current = ""
+                state = .bare
+            } else if case .closedQuote = state {
+                guard character.isWhitespace else { return nil }
+            } else {
+                current.append(character)
+            }
         }
         index = value.index(after: index)
     }
 
-    guard quote == nil else { return nil }
-    let key = quotedComponent ? current : current.trimmingCharacters(in: .whitespaces)
-    guard !key.isEmpty else { return nil }
+    guard let key = state.key(current) else { return nil }
     result.append(key)
     return result
+}
+
+private enum TOMLKeyComponent {
+    case bare
+    case quoted(TOMLKeyQuote)
+    case closedQuote
+
+    func key(_ text: String) -> String? {
+        let key: String
+        switch self {
+        case .bare:
+            key = text.trimmingCharacters(in: .whitespaces)
+        case .closedQuote:
+            key = text
+        case .quoted:
+            return nil
+        }
+        return key.isEmpty ? nil : key
+    }
 }
 
 private func tomlEscape(
