@@ -15,6 +15,25 @@ import Darwin
 import Glibc
 #endif
 
+#if os(Linux)
+private enum LinuxReplacementPhase {
+    case preparing
+    case exchanged
+    case backupPublished
+
+    var hasCommitted: Bool { self != .preparing }
+}
+
+private func restoreParkedBackup(_ parkedBackup: URL?, replacing backup: URL, using manager: FileManager) {
+    if manager.fileExists(atPath: backup.path) {
+        try? manager.removeItem(at: backup)
+    }
+    if let parkedBackup, !manager.fileExists(atPath: backup.path) {
+        try? manager.moveItem(at: parkedBackup, to: backup)
+    }
+}
+#endif
+
 public enum MCPClientInstall {
     /// Whether `path` is something the client can actually execute: present, a
     /// regular file (not a directory or a dangling symlink), and executable.
@@ -234,14 +253,6 @@ public enum MCPClientInstall {
     }
 
 #if os(Linux)
-    private enum LinuxReplacementPhase {
-        case preparing
-        case exchanged
-        case backupPublished
-
-        var hasCommitted: Bool { self != .preparing }
-    }
-
     /// Foundation's `replaceItemAt` is unavailable as a reliable transactional
     /// primitive on Linux. Copy the current file to the recoverable backup, then
     /// atomically rename the prepared file over the still-live path. At every crash
@@ -295,19 +306,14 @@ public enum MCPClientInstall {
                 try syncDirectory(at: directory)
             }
         } catch {
-            let committedError = phase.hasCommitted
-                ? ConfigWriteError.committed(detail: error.localizedDescription)
-                : nil
             if manager.fileExists(atPath: temporary.path) {
                 try? manager.removeItem(at: temporary)
             }
-            if !phase.hasCommitted, manager.fileExists(atPath: backup.path) {
-                try? manager.removeItem(at: backup)
+            if phase.hasCommitted {
+                throw ConfigWriteError.committed(detail: error.localizedDescription)
             }
-            if !phase.hasCommitted, let parkedBackup, !manager.fileExists(atPath: backup.path) {
-                try? manager.moveItem(at: parkedBackup, to: backup)
-            }
-            throw committedError ?? error
+            restoreParkedBackup(parkedBackup, replacing: backup, using: manager)
+            throw error
         }
     }
 
