@@ -234,6 +234,14 @@ public enum MCPClientInstall {
     }
 
 #if os(Linux)
+    private enum LinuxReplacementPhase {
+        case preparing
+        case exchanged
+        case backupPublished
+
+        var hasCommitted: Bool { self != .preparing }
+    }
+
     /// Foundation's `replaceItemAt` is unavailable as a reliable transactional
     /// primitive on Linux. Copy the current file to the recoverable backup, then
     /// atomically rename the prepared file over the still-live path. At every crash
@@ -253,12 +261,13 @@ public enum MCPClientInstall {
         let backup = directory.appendingPathComponent(url.lastPathComponent + backupSuffix)
         let previousBackup = directory
             .appendingPathComponent(".mcp-client-install-\(UUID().uuidString).previous-backup")
-        var (parkedPreviousBackup, installedCurrent) = (false, false)
+        var parkedBackup: URL?
+        var phase = LinuxReplacementPhase.preparing
 
         do {
             if manager.fileExists(atPath: backup.path) {
                 try manager.moveItem(at: backup, to: previousBackup)
-                parkedPreviousBackup = true
+                parkedBackup = previousBackup
             }
 
             let permissions = try manager.attributesOfItem(atPath: url.path)[.posixPermissions]
@@ -268,34 +277,35 @@ public enum MCPClientInstall {
             try hooks.afterCheckingTarget()
             try boundDirectory.requireStillNamed()
             try atomicExchange(temporary, url)
-            installedCurrent = true
+            phase = .exchanged
             guard try configurationIdentity(at: temporary) == targetIdentity else {
                 try atomicExchange(temporary, url)
-                installedCurrent = false
+                phase = .preparing
                 throw InstallWorkflowError.configurationChanged(url: displayURL)
             }
             try manager.moveItem(at: temporary, to: backup)
+            phase = .backupPublished
             try syncBackup(backup, in: directory)
             try hooks.afterCommit()
             try applyPermissions(permissions, to: url)
             try syncDirectory(at: directory)
 
-            if parkedPreviousBackup {
-                try manager.removeItem(at: previousBackup)
+            if let parkedBackup {
+                try manager.removeItem(at: parkedBackup)
                 try syncDirectory(at: directory)
             }
         } catch {
-            let committedError = installedCurrent
+            let committedError = phase.hasCommitted
                 ? ConfigWriteError.committed(detail: error.localizedDescription)
                 : nil
             if manager.fileExists(atPath: temporary.path) {
                 try? manager.removeItem(at: temporary)
             }
-            if !installedCurrent, manager.fileExists(atPath: backup.path) {
+            if !phase.hasCommitted, manager.fileExists(atPath: backup.path) {
                 try? manager.removeItem(at: backup)
             }
-            if !installedCurrent, parkedPreviousBackup, !manager.fileExists(atPath: backup.path) {
-                try? manager.moveItem(at: previousBackup, to: backup)
+            if !phase.hasCommitted, let parkedBackup, !manager.fileExists(atPath: backup.path) {
+                try? manager.moveItem(at: parkedBackup, to: backup)
             }
             throw committedError ?? error
         }
