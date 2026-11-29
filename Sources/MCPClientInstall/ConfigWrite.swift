@@ -15,6 +15,25 @@ import Darwin
 import Glibc
 #endif
 
+#if os(Linux)
+private enum LinuxReplacementPhase {
+    case preparing
+    case exchanged
+    case backupPublished
+
+    var hasCommitted: Bool { self != .preparing }
+}
+
+private func restoreParkedBackup(_ parkedBackup: URL?, replacing backup: URL, using manager: FileManager) {
+    if manager.fileExists(atPath: backup.path) {
+        try? manager.removeItem(at: backup)
+    }
+    if let parkedBackup, !manager.fileExists(atPath: backup.path) {
+        try? manager.moveItem(at: parkedBackup, to: backup)
+    }
+}
+#endif
+
 public enum MCPClientInstall {
     /// Whether `path` is something the client can actually execute: present, a
     /// regular file (not a directory or a dangling symlink), and executable.
@@ -253,12 +272,13 @@ public enum MCPClientInstall {
         let backup = directory.appendingPathComponent(url.lastPathComponent + backupSuffix)
         let previousBackup = directory
             .appendingPathComponent(".mcp-client-install-\(UUID().uuidString).previous-backup")
-        var (parkedPreviousBackup, installedCurrent) = (false, false)
+        var parkedBackup: URL?
+        var phase = LinuxReplacementPhase.preparing
 
         do {
             if manager.fileExists(atPath: backup.path) {
                 try manager.moveItem(at: backup, to: previousBackup)
-                parkedPreviousBackup = true
+                parkedBackup = previousBackup
             }
 
             let permissions = try manager.attributesOfItem(atPath: url.path)[.posixPermissions]
@@ -268,36 +288,32 @@ public enum MCPClientInstall {
             try hooks.afterCheckingTarget()
             try boundDirectory.requireStillNamed()
             try atomicExchange(temporary, url)
-            installedCurrent = true
+            phase = .exchanged
             guard try configurationIdentity(at: temporary) == targetIdentity else {
                 try atomicExchange(temporary, url)
-                installedCurrent = false
+                phase = .preparing
                 throw InstallWorkflowError.configurationChanged(url: displayURL)
             }
             try manager.moveItem(at: temporary, to: backup)
+            phase = .backupPublished
             try syncBackup(backup, in: directory)
             try hooks.afterCommit()
             try applyPermissions(permissions, to: url)
             try syncDirectory(at: directory)
 
-            if parkedPreviousBackup {
-                try manager.removeItem(at: previousBackup)
+            if let parkedBackup {
+                try manager.removeItem(at: parkedBackup)
                 try syncDirectory(at: directory)
             }
         } catch {
-            let committedError = installedCurrent
-                ? ConfigWriteError.committed(detail: error.localizedDescription)
-                : nil
             if manager.fileExists(atPath: temporary.path) {
                 try? manager.removeItem(at: temporary)
             }
-            if !installedCurrent, manager.fileExists(atPath: backup.path) {
-                try? manager.removeItem(at: backup)
+            if phase.hasCommitted {
+                throw ConfigWriteError.committed(detail: error.localizedDescription)
             }
-            if !installedCurrent, parkedPreviousBackup, !manager.fileExists(atPath: backup.path) {
-                try? manager.moveItem(at: previousBackup, to: backup)
-            }
-            throw committedError ?? error
+            restoreParkedBackup(parkedBackup, replacing: backup, using: manager)
+            throw error
         }
     }
 
